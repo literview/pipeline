@@ -3,19 +3,21 @@ Journal-based paper ingestion for LiterView.
 
 Fetches papers from ALL journals in journals_config.py, batched by discipline.
 Each discipline's journals are queried together using OpenAlex OR filter.
+A source in SOURCE_WORK_FILTERS or MONTH_DATED_SOURCES (NBER) is read on its own, with its filter; a rolling run
+reads a month-dated source one month at a time for the previous and the current month (ledger task nber-ingest-web).
 """
 import os
 import sys
 import time
 import httpx
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from dotenv import load_dotenv
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from db import get_client, upsert_paper, link_paper_to_discipline, get_disciplines_map
 from db import _match_existing as db_match
-from journals_config import JOURNALS_BY_DISCIPLINE
+from journals_config import JOURNALS_BY_DISCIPLINE, MONTH_DATED_SOURCES, SOURCE_WORK_FILTERS
 # The per-work half of this file now lives in ingest_work.py, so the capture drain ingests
 # under the same normalization (ledger task capture-drain-ingest, design item 2). Re-exported
 # under their old names: every existing caller and test keeps working.
@@ -121,10 +123,16 @@ def fetch_papers_by_sources(
     to_date: str | None = None,
     per_page: int = 200,
     max_papers: int = 100000,
+    extra_filter: str | None = None,
+    verify_count: bool = False,
 ) -> list[dict]:
     """
     Fetch papers from multiple sources via OpenAlex within [from_date, to_date].
     Uses OR filter to batch all source IDs for a discipline into one query.
+    `extra_filter` is appended to the OpenAlex filter (SOURCE_WORK_FILTERS). With `verify_count` the distinct raw work
+    ids read, counted before normalize_openalex drops any work, must equal the query's `meta.count`, else
+    PartialFetchError: works of a month-dated source all share one publication date, so a page boundary falls inside
+    a tie of the sort.
     With OPENALEX_API_KEY set, the key goes on every request and the pages are read by cursor. Without it, the pages
     are read by `page=`, which OpenAlex serves only up to the first PAGE_PAGING_CAP results: a query with more raises
     PartialFetchError (cause PagingCapError) after reading them, never a silent stop.
@@ -139,6 +147,8 @@ def fetch_papers_by_sources(
     ]
     if to_date:
         filter_parts.insert(1, f"to_publication_date:{to_date}")
+    if extra_filter:
+        filter_parts.append(extra_filter)
 
     url = "https://api.openalex.org/works"
     params = {
@@ -154,6 +164,8 @@ def fetch_papers_by_sources(
 
     cursor = "*"
     page = 0
+    raw_ids: set[str] = set()
+    expected: int | None = None
     while len(papers) < max_papers:
         page += 1
         if key:
@@ -169,16 +181,20 @@ def fetch_papers_by_sources(
         except Exception as e:
             raise PartialFetchError(papers, page, e) from e
 
+        meta = data.get("meta", {})
+        if isinstance(meta.get("count"), int):
+            expected = meta["count"]
         results = data.get("results", [])
         if not results:
             break
 
         for work in results:
+            if work.get("id"):
+                raw_ids.add(work["id"])
             paper = normalize_openalex(work)
             if paper:
                 papers.append(paper)
 
-        meta = data.get("meta", {})
         if key:
             cursor = meta.get("next_cursor")
             if not cursor:
@@ -189,7 +205,20 @@ def fetch_papers_by_sources(
                 break
         time.sleep(0.1)
 
+    if verify_count and expected is not None and len(raw_ids) != expected:
+        raise PartialFetchError(papers, page, RuntimeError(
+            f"read {len(raw_ids)} distinct works, meta.count {expected}"))
     return papers
+
+
+def month_windows(today: date) -> list[tuple[str, str]]:
+    """(first day, last day) of the previous month and of the current month, oldest first: a rolling run's windows for
+    a month-dated source (on 2027-01-05: 2026-12-01..2026-12-31, 2027-01-01..2027-01-31)."""
+    cur = today.replace(day=1)
+    prev = (cur - timedelta(days=1)).replace(day=1)
+    nxt = (cur + timedelta(days=32)).replace(day=1)
+    return [(prev.isoformat(), (cur - timedelta(days=1)).isoformat()),
+            (cur.isoformat(), (nxt - timedelta(days=1)).isoformat())]
 
 
 def save_papers(client, papers: list[dict], historical: bool) -> tuple[int, int]:
@@ -278,13 +307,44 @@ def main(
     seen_ids = set()
     failed: list[str] = []
 
+    def collect(papers: list[dict], discipline_id) -> int:
+        """Adds the papers not seen yet to all_papers with the config name as source and their disciplines; returns
+        how many it added."""
+        nonlocal absent
+        new_count = 0
+        for paper in papers:
+            openalex_id = paper.get("openalex_id")
+            if openalex_id and openalex_id not in seen_ids:
+                seen_ids.add(openalex_id)
+                # Normalize source name to match config
+                src_oa_id = paper.pop("source_openalex_id", None)
+                if src_oa_id and src_oa_id in source_id_to_name:
+                    paper["source"] = source_id_to_name[src_oa_id]
+                # the source's disciplines (a paper of a journal on both the Politics and the Policy lists links to
+                # both, whichever discipline's query returned it first); a source absent from the map links to the
+                # discipline that fetched it
+                slugs = source_id_to_slugs.get(src_oa_id) if src_oa_id else None
+                if slugs:
+                    paper["_discipline_ids"] = [disciplines_map[s] for s in slugs]
+                else:
+                    paper["_discipline_ids"] = [discipline_id]
+                    absent += 1
+                all_papers.append(paper)
+                new_count += 1
+        return new_count
+
+    # A source with its own filter or month-first dates is read on its own after the batches (nber-ingest-web).
+    separate = set(SOURCE_WORK_FILTERS) | set(MONTH_DATED_SOURCES)
+    separate_reads: list[tuple[str, str, object]] = []   # (discipline slug, source id, discipline id)
+
     for disc_idx, (discipline_slug, journals) in enumerate(JOURNALS_BY_DISCIPLINE.items(), 1):
         discipline_id = disciplines_map.get(discipline_slug)
         if not discipline_id:
             print(f"[{disc_idx}/{len(JOURNALS_BY_DISCIPLINE)}] {discipline_slug}: not in DB, skipping")
             continue
 
-        source_ids = list(journals.keys())
+        separate_reads += [(discipline_slug, s, discipline_id) for s in journals if s in separate]
+        source_ids = [s for s in journals.keys() if s not in separate]
         if not source_ids:
             continue
 
@@ -296,27 +356,7 @@ def main(
                 papers = e.papers
                 print(f"[{disc_idx}/{len(JOURNALS_BY_DISCIPLINE)}] {discipline_slug}: Error - {e}; "
                       f"keeping {len(papers)} papers already read")
-            new_count = 0
-
-            for paper in papers:
-                openalex_id = paper.get("openalex_id")
-                if openalex_id and openalex_id not in seen_ids:
-                    seen_ids.add(openalex_id)
-                    # Normalize source name to match config
-                    src_oa_id = paper.pop("source_openalex_id", None)
-                    if src_oa_id and src_oa_id in source_id_to_name:
-                        paper["source"] = source_id_to_name[src_oa_id]
-                    # the source's disciplines (a paper of a journal on both the Politics and the Policy lists links to
-                    # both, whichever discipline's query returned it first); a source absent from the map links to the
-                    # discipline that fetched it
-                    slugs = source_id_to_slugs.get(src_oa_id) if src_oa_id else None
-                    if slugs:
-                        paper["_discipline_ids"] = [disciplines_map[s] for s in slugs]
-                    else:
-                        paper["_discipline_ids"] = [discipline_id]
-                        absent += 1
-                    all_papers.append(paper)
-                    new_count += 1
+            new_count = collect(papers, discipline_id)
 
             print(f"[{disc_idx}/{len(JOURNALS_BY_DISCIPLINE)}] {discipline_slug} ({len(source_ids)} journals): {new_count} papers")
             time.sleep(0.1)
@@ -325,6 +365,33 @@ def main(
             if discipline_slug not in failed:
                 failed.append(discipline_slug)
             print(f"[{disc_idx}/{len(JOURNALS_BY_DISCIPLINE)}] {discipline_slug}: Error - {e}")
+
+    # A rolling run reads a month-dated source by month; a historical run reads its own window. `historical` is not
+    # touched, so a rolling run's papers are saved as rolling ones.
+    for discipline_slug, src_id, discipline_id in separate_reads:
+        label = f"{discipline_slug}:{src_id}"
+        if not historical and src_id in MONTH_DATED_SOURCES:
+            windows = month_windows(datetime.now().date())
+        else:
+            windows = [(from_date, to_date)]
+        for win_from, win_to in windows:
+            try:
+                try:
+                    papers = fetch_papers_by_sources([src_id], from_date=win_from, to_date=win_to, per_page=per_page,
+                                                     extra_filter=SOURCE_WORK_FILTERS.get(src_id), verify_count=True)
+                except PartialFetchError as e:
+                    if label not in failed:
+                        failed.append(label)
+                    papers = e.papers
+                    print(f"[separate] {label} {win_from}..{win_to or 'now'}: Error - {e}; "
+                          f"keeping {len(papers)} papers already read")
+                new_count = collect(papers, discipline_id)
+                print(f"[separate] {label} {win_from}..{win_to or 'now'}: {new_count} papers")
+                time.sleep(0.1)
+            except Exception as e:
+                if label not in failed:
+                    failed.append(label)
+                print(f"[separate] {label} {win_from}..{win_to or 'now'}: Error - {e}")
 
     print(f"\n[Ingest] Collected {len(all_papers)} unique papers from {len(JOURNALS_BY_DISCIPLINE)} disciplines")
     print(f"[Ingest] {absent} papers with a source id absent from the map")

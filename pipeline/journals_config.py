@@ -228,6 +228,7 @@ JOURNALS_BY_DISCIPLINE = {
         "S147692640": "Journal of Urban Economics",
         "S165087003": "Journal of the European Economic Association",
         "S136745531": "Macroeconomic Dynamics",
+        "S2809516038": "National Bureau of Economic Research",  # NBER working papers (OpenAlex type repository; nber-ingest-web)
         "S92565720": "Oxford Bulletin of Economics and Statistics",  # ISSN: 0305-9049
         "S203860005": "Quarterly Journal of Economics",
         "S34139249": "RAND Journal of Economics",
@@ -294,6 +295,17 @@ JOURNALS_BY_DISCIPLINE = {
     },
 
 }
+
+
+# Sources read on their own, outside their discipline's batch, with this extra OpenAlex filter (nber-ingest-web):
+# the NBER source also holds data pages (type dataset, DOIs 10.60592/...), which are not working papers.
+SOURCE_WORK_FILTERS = {
+    "S2809516038": "type:report,doi_starts_with:10.3386/w",
+}
+
+# Sources whose OpenAlex publication_date is the 1st of the month (NBER, measured 2026-11-28): a rolling run reads
+# them one month at a time for the previous month and the current month instead of the last --days days.
+MONTH_DATED_SOURCES = {"S2809516038"}
 
 
 # ISSN mapping for Crossref fallback
