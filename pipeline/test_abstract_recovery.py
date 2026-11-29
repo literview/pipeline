@@ -109,6 +109,24 @@ check("a long abstract ending in ... is kept", ok)
 ok, _ = ar.is_valid_abstract("w" * 200 + ".", None)
 check("a 201-char abstract ending in a period is kept", ok)
 
+# ── recover_batch: NBER abstracts get the space between sentences (2026-11-29) ─
+JOINED = ("which from July 1, 2024 required Airbnb and other providers to advertise fee-inclusive prices.Using "
+          "Coarsened Exact Matching to compare Airbnb listings in San Diego and San Francisco with those in Seattle")
+written = []
+real = (ar.s2_batch, ar.resolve_paper_ids, ar.execute_write)
+ar.s2_batch = lambda dois, keys, rate=1.1: {d: JOINED for d in dois}
+ar.resolve_paper_ids = lambda conn, ids: {str(i): i for i in ids}
+ar.execute_write = lambda conn, sql, params: written.append(params)
+try:
+    ar.recover_batch(None, [{"id": "p1", "doi": "https://doi.org/10.3386/w35989", "title": "A"},
+                            {"id": "p2", "doi": "10.1016/j.jpubeco.2026.105000", "title": "B"}], set_state=False)
+finally:
+    ar.s2_batch, ar.resolve_paper_ids, ar.execute_write = real
+by_id = {p[2]: p[0] for p in written}
+check("an NBER abstract is written with its sentence joins spaced",
+      by_id.get("p1") == JOINED.replace("prices.Using", "prices. Using"))
+check("a non-NBER abstract is written as recovered", by_id.get("p2") == JOINED)
+
 # ── summary ──────────────────────────────────────────────────────────────────
 print()
 if _failures:

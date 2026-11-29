@@ -29,9 +29,11 @@ from urllib.parse import unquote, urlsplit
 
 try:  # consumers that put pipeline/ on sys.path (every pipeline script)
     from journals_config import JOURNALS_BY_DISCIPLINE
+    from nber_abstract import nber_abstract
     from text_norm import is_truncated_preview
 except ImportError:  # consumers that import this as a package
     from pipeline.journals_config import JOURNALS_BY_DISCIPLINE
+    from pipeline.nber_abstract import nber_abstract
     from pipeline.text_norm import is_truncated_preview
 
 SOURCES = ("openalex", "crossref", "arxiv")
@@ -317,6 +319,9 @@ def normalize_openalex(work: dict, *, min_title: int = 20) -> dict | None:
     if not is_valid_paper(title, source, authors, min_title=min_title):
         return None
 
+    # NBER abstracts lose the space between sentences (nber_abstract.py).
+    abstract = nber_abstract(abstract, work.get("doi"), source)
+
     return {
         "title": title,
         "abstract": abstract,
@@ -363,6 +368,7 @@ def normalize_crossref(item: dict, journal_name: str | None = None, *, min_title
     abstract = item.get("abstract", "")
     if abstract:
         abstract = re.sub(r"<[^>]+>", "", abstract).strip()
+    abstract = nber_abstract(abstract, doi, journal_name)  # nber_abstract.py
 
     authors = []
     for author in item.get("author", []):

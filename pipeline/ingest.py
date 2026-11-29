@@ -19,6 +19,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 from db import get_client, upsert_paper, link_paper_to_discipline, link_paper_to_tag, get_disciplines_map, get_tags_map
 from text_norm import is_truncated_preview
 from ingest_work import biblio_from_openalex, openalex_pdf_url  # biblio: migration 068
+from nber_abstract import nber_abstract
 
 load_dotenv()
 
@@ -461,6 +462,9 @@ def normalize_openalex(work: dict) -> dict | None:
     if not is_valid_paper(title, source, authors):
         return None
 
+    # NBER abstracts lose the space between sentences (nber_abstract.py).
+    abstract = nber_abstract(abstract, work.get("doi"), source)
+
     # Extract concept IDs for discipline/subfield mapping
     concept_ids = []
     for concept in work.get("concepts", []):
@@ -543,7 +547,7 @@ def normalize_nber(entry: dict) -> dict | None:
 
     return {
         "title": title,
-        "abstract": entry.get("summary"),
+        "abstract": nber_abstract(entry.get("summary"), None, "NBER Working Papers"),
         "authors": authors,
         "source": "NBER Working Papers",
         "published_date": entry.get("published"),

@@ -29,6 +29,7 @@ from ingest_journals import link_slugs_for
 from journals_config import JOURNAL_ISSNS, JOURNALS_BY_DISCIPLINE
 from text_norm import is_truncated_preview
 from ingest_work import biblio_from_crossref  # volume, issue, pages (migration 068)
+from nber_abstract import nber_abstract
 
 OPENALEX_EMAIL = os.environ.get("OPENALEX_EMAIL", os.environ.get("CROSSREF_EMAIL", ""))
 
@@ -172,6 +173,7 @@ def normalize_crossref_paper(item: dict, journal_name: str) -> dict | None:
         abstract = abstract.strip()
     if not abstract and doi:
         abstract = fetch_abstract_from_openalex(doi) or ""
+    abstract = nber_abstract(abstract, doi, journal_name)  # NBER sentence joins (nber_abstract.py)
 
     # Get authors
     authors = []

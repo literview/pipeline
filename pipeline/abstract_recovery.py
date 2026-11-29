@@ -31,6 +31,7 @@ import httpx
 import requests
 
 from db import execute_write, resolve_paper_ids
+from nber_abstract import nber_abstract
 from text_norm import is_truncated_preview
 
 # ── DOI prefixes that sit behind Cloudflare and need the Home CDP drain ──────
@@ -244,7 +245,8 @@ def recover_batch(conn, papers: list[dict], *, s2_keys: list[str] | None = None,
                 return False
             if str(pid) != str(by_doi[doi]["id"]):
                 stats["repointed_through_merge"] += 1
-            execute_write(conn, UPDATE_SQL, [abstract, source, pid])
+            # NBER abstracts lose the space between sentences (nber_abstract.py).
+            execute_write(conn, UPDATE_SQL, [nber_abstract(abstract, doi), source, pid])
         done.add(doi)
         stats[f"recovered_{source}"] += 1
         return True
