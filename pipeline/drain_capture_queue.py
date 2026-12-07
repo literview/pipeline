@@ -141,7 +141,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "pipeline"))
 load_dotenv(ROOT / ".env.local", override=False)
 
-from db import _match_existing as db_match, upsert_paper  # noqa: E402
+from db import _match_existing as db_match, is_working_paper, upsert_paper  # noqa: E402
 from ingest_work import (_first_str, book_work_type, crossref_publisher, normalize,  # noqa: E402
                          normalize_book, source_disciplines, would_ingest)
 from merge_papers import BUMP_SQL, _fold_library_rows, has_column, has_table  # noqa: E402
@@ -471,20 +471,21 @@ def pick_title(meta: dict, cands: list[dict]) -> tuple[str, dict | None, list[st
 TITLE_CORPUS_SQL = (
     "SELECT normalize_doi(p.doi), p.title, "
     "coalesce(p.published_year, extract(year from p.published_date)::int), p.authors, j.name, "
-    "p.openalex_id "
+    "p.openalex_id, p.source "
     "FROM papers p LEFT JOIN journals j ON j.id = p.journal_id "
     "WHERE p.title %% %s AND p.doi IS NOT NULL "
     f"ORDER BY similarity(p.title, %s) DESC LIMIT {TITLE_CANDIDATES_MAX}")
 
 
 def corpus_title_candidates(cur, title: str) -> list[dict]:
-    """resolve-title.ts CORPUS_SQL, plus the paper's OpenAlex id."""
+    """resolve-title.ts CORPUS_SQL, plus the paper's OpenAlex id and its `papers.source` (which the working-paper test
+    reads)."""
     cur.execute(TITLE_CORPUS_SQL, [title, title])
     out = []
-    for doi, t, year, authors, venue, oa in cur.fetchall():
+    for doi, t, year, authors, venue, oa, source in cur.fetchall():
         names = [a.get("name") for a in authors if isinstance(a, dict)] if isinstance(authors, list) else []
         out.append({"doi": doi, "title": t or "", "year": year, "venue": venue, "openalex_id": oa,
-                    "authors": [n for n in names if isinstance(n, str)]})
+                    "source": source, "authors": [n for n in names if isinstance(n, str)]})
     return out
 
 
@@ -527,9 +528,16 @@ def openalex_title_candidates(title: str, year: int | None) -> list[dict] | None
                         if isinstance(a, dict) and isinstance(a.get("author"), dict)
                         and isinstance(a["author"].get("display_name"), str)],
             "venue": src.get("display_name") if isinstance(src.get("display_name"), str) else None,
+            "venue_type": src.get("type") if isinstance(src.get("type"), str) else None,
             "openalex_id": ids.get("openalex") if isinstance(ids.get("openalex"), str) else None,
         })
     return out
+
+
+def is_journal_article(cand: dict) -> bool:
+    """An OpenAlex title candidate that is a journal article: not a working paper, and its primary location's source
+    type is `journal` (a repository copy, such as an SSRN preprint of the same paper, is not the article)."""
+    return not is_working_paper(cand.get("doi"), cand.get("venue")) and cand.get("venue_type") == "journal"
 
 
 def resolve_title(cur, meta: dict | None, *, network: bool = True, corpus=None, openalex=None
@@ -538,14 +546,32 @@ def resolve_title(cur, meta: dict | None, *, network: bool = True, corpus=None, 
     accepted and none is ambiguous. A match is {doi, openalex_id, source, matched}. Reasons:
     unresolvable, ambiguous, no_match, no_network (the corpus missed and OpenAlex was not asked),
     unavailable (the corpus missed and OpenAlex did not answer 200).
-    `corpus` and `openalex` default to this module's two candidate functions, looked up per call."""
+    `corpus` and `openalex` default to this module's two candidate functions, looked up per call.
+
+    A working paper and its journal version (ledger task crawler-wp-guards): when the one corpus match is a working
+    paper and the row names no venue (no venue word took part in the match), OpenAlex is asked for the journal article
+    first. Its candidates that are journal articles (is_journal_article) go through the same rules; one DOI is the
+    match, two or more are ambiguous, none keeps the corpus working paper. OpenAlex not asked (no_network) or not
+    answering 200 (unavailable) links nothing. A work OpenAlex merged with its article under an NBER primary location
+    offers no separate article, so the corpus working paper stays for it."""
     corpus = corpus or corpus_title_candidates
     openalex = openalex or openalex_title_candidates
     if meta is None:
         return None, "unresolvable"
     kind, cand, matched = pick_title(meta, corpus(cur, meta["title"]))
     source = "corpus"
-    if kind == "none":
+    if kind == "one" and not meta.get("venue_words") and is_working_paper(cand.get("doi"), cand.get("source")):
+        if not network:
+            return None, "no_network"
+        works = openalex(meta["title"], meta["year"])
+        if works is None:
+            return None, "unavailable"
+        art_kind, art, art_matched = pick_title(meta, [w for w in works if is_journal_article(w)])
+        if art_kind == "ambiguous":
+            return None, "ambiguous"
+        if art_kind == "one":
+            cand, matched, source = art, art_matched, "openalex"
+    elif kind == "none":
         if not network:
             return None, "no_network"
         works = openalex(meta["title"], meta["year"])

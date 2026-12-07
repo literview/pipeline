@@ -3,6 +3,7 @@ Database client for LiterView pipeline.
 Uses psycopg2 to connect directly to Neon PostgreSQL.
 """
 import os
+import re
 import psycopg2
 import psycopg2.extras
 from dotenv import load_dotenv
@@ -257,6 +258,51 @@ def _match_existing(conn, paper: dict):
     return None
 
 
+# Working papers and journal rows (ledger task crawler-wp-guards). A journal article and its NBER working paper are
+# separate rows, and a working paper never overwrites a journal row. is_working_paper() is isWorkingPaper of
+# lib/working-paper.ts in LiterView: a row or record with a source is a working paper only when that source is a
+# working-paper source, and then the DOI decides when there is one (an NBER working paper is 10.3386/w<number>; the same
+# OpenAlex source also holds chapters, 10.3386/c, and data pages, 10.60592/). The two lists stay equal, which
+# pipeline/test_wp_guard.py checks.
+WORKING_PAPER_SOURCES = frozenset({"National Bureau of Economic Research"})
+NBER_WP_DOI = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:)?10\.3386/w[0-9]+$", re.IGNORECASE)
+# Not journal rows: the working-paper sources, arXiv, and the NBER RSS ingest's legacy source name, which the web list
+# does not hold (so it stays out of WORKING_PAPER_SOURCES) but which names no journal either.
+NON_JOURNAL_SOURCES = WORKING_PAPER_SOURCES | {"arXiv", "NBER Working Papers"}
+
+
+def _trimmed(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def is_working_paper(doi, source) -> bool:
+    """A working paper: (papers.doi, papers.source) of a row, or the DOI and the primary location's display name of an
+    OpenAlex record."""
+    s = _trimmed(source)
+    if s and s not in WORKING_PAPER_SOURCES:
+        return False
+    d = _trimmed(doi)
+    if d:
+        return bool(NBER_WP_DOI.match(d))
+    return s != ""
+
+
+def is_journal_source(source) -> bool:
+    """A stored row's `papers.source` names a journal: non-empty and not in NON_JOURNAL_SOURCES. No column tells a
+    repository from a journal, so a repository's display name (SSRN Electronic Journal) counts as a journal here."""
+    s = _trimmed(source)
+    return s != "" and s not in NON_JOURNAL_SOURCES
+
+
+def _keeps_journal_row(conn, paper: dict, row_id) -> bool:
+    """True when the incoming `paper` is a working paper and the row it resolved to is a journal row; upsert_paper then
+    writes no column of that row. The stored source is read only for an incoming working paper."""
+    if not is_working_paper(paper.get("doi"), paper.get("source")):
+        return False
+    row = execute_one(conn, "SELECT source FROM papers WHERE id = %s", [row_id])
+    return bool(row) and is_journal_source(row.get("source"))
+
+
 def upsert_paper(conn, paper: dict, *, commit: bool = True) -> tuple[str | None, bool]:
     """
     Insert or update a paper. Returns (paper_id, inserted) -- `inserted` is True only when this
@@ -271,6 +317,10 @@ def upsert_paper(conn, paper: dict, *, commit: bool = True) -> tuple[str | None,
     nothing here commits or rolls back the connection, so the caller's transaction keeps its locks
     to its own end; the INSERT runs inside a savepoint, and a unique violation rolls back to it
     before the one re-select.
+
+    A working paper that resolves to a journal row (matched, or a redirect's winner) writes no
+    column of that row and returns (row id, False), for every caller (ledger task crawler-wp-guards).
+    A journal record that resolves to a working-paper row updates it as before.
     """
     write = execute_write if commit else _write_in_transaction
 
@@ -294,6 +344,9 @@ def upsert_paper(conn, paper: dict, *, commit: bool = True) -> tuple[str | None,
 
     if not existing:
         winner = _redirect_winner(conn, paper)
+        if winner and _keeps_journal_row(conn, paper, winner):
+            # A working paper does not fill a journal winner either: its abstract and PDF are not the article's.
+            return winner, False
         if winner:
             # A merge already decided that this record IS the winner. Do NOT run the normal column
             # update: it would write the LOSER's title / doi / openalex_id / published_date /
@@ -313,6 +366,10 @@ def upsert_paper(conn, paper: dict, *, commit: bool = True) -> tuple[str | None,
             return winner, False
 
     if existing:
+        if _keeps_journal_row(conn, paper, existing["id"]):
+            # A working paper never overwrites a journal row: no column is written, and the caller links to the row
+            # as it stands (OpenAlex merges some articles with their NBER working paper under one work id).
+            return existing["id"], False
         # Update existing paper
         if "authors" in paper:
             # A re-crawl must not strip author IDs a later pass wrote into the stored elements
