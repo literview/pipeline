@@ -1,0 +1,124 @@
+name: Vacuum papers
+
+# LiterView ledger task pipeline-daily-vacuum. Once a day, runs VACUUM (ANALYZE) on the papers
+# table. At the default autovacuum scale factor (0.2) autovacuum waits for about 44,000 dead
+# tuples on papers, while the table gains about 500 a day, so it ran only every few weeks: on
+# 2026-12-11 the table held 29,048 dead tuples, last autovacuumed 2026-11-22, with 58,813 of
+# 76,570 pages all-visible. A hand-run VACUUM (ANALYZE) took 58 s and left 0 dead tuples and every
+# page all-visible. The owner chose this daily run (option 나 of 2026-12-10) over per-table
+# autovacuum settings and over a one-time vacuum.
+#
+# 08:10 UTC: after classify.yml (05:30) and neon-cu-guard.yml (07:40), and away from the 6-hourly
+# crawl in ingest.yml. VACUUM cannot run inside a transaction block, and the pooler is PgBouncer
+# in transaction mode, where a session-level statement_timeout would not hold, so the job uses the
+# direct endpoint, rewritten the way author-ids.yml does it.
+#
+# neon-cu-guard.yml will see about one minute of extra compute a day; that constant enters its
+# seven-day mean within a week. This repository is public, so the job prints counts only: no ids,
+# no host, no connection string. The 60-day auto-disable of scheduled workflows in a public
+# repository is covered by gh-cron-watchdog.
+
+on:
+  schedule:
+    - cron: '10 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vacuum
+  cancel-in-progress: false
+
+jobs:
+  vacuum:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements-ingest.txt
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements-ingest.txt
+
+      # The secret is the production pooler; VACUUM goes to the direct endpoint. The rewritten
+      # string is masked because GitHub masks the secret it was derived from, not this value.
+      - name: Point DATABASE_URL at the direct endpoint
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          DIRECT="${DATABASE_URL/-pooler./.}"
+          echo "::add-mask::$DIRECT"
+          echo "DATABASE_URL=$DIRECT" >> "$GITHUB_ENV"
+
+      # Fails when the role could not vacuum the table (a "skipping" warning) or when fewer than
+      # 95 percent of the table's pages are all-visible afterwards.
+      - name: Vacuum papers
+        run: |
+          python - <<'PY'
+          import os, sys, time
+          import psycopg2
+
+          conn = psycopg2.connect(os.environ["DATABASE_URL"])
+          conn.autocommit = True
+          cur = conn.cursor()
+          cur.execute("SET statement_timeout = 0")
+
+          def state():
+              cur.execute(
+                  "SELECT s.n_dead_tup, c.relpages, c.relallvisible"
+                  " FROM pg_stat_user_tables s JOIN pg_class c ON c.oid = s.relid"
+                  " WHERE s.schemaname = 'public' AND s.relname = 'papers'"
+              )
+              return cur.fetchone()
+
+          def line(label, row):
+              dead, pages, visible = row
+              share = visible / pages if pages else 0.0
+              return f"{label}: dead tuples {dead}, all-visible pages {visible} of {pages} ({share:.4f})", share
+
+          before = state()
+          t0 = time.monotonic()
+          cur.execute("VACUUM (ANALYZE) papers")
+          seconds = time.monotonic() - t0
+          skipped = [n.strip() for n in conn.notices if "skipping" in n]
+          after = state()
+          conn.close()
+
+          b_line, _ = line("before", before)
+          a_line, a_share = line("after", after)
+          lines = [b_line, a_line, f"seconds: {seconds:.1f}"]
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as f:
+                  f.write("\n".join(f"- {x}" for x in lines) + "\n")
+          print("\n".join(lines))
+
+          if skipped:
+              print("VACUUM skipped the table:", "; ".join(skipped))
+              sys.exit(1)
+          if a_share < 0.95:
+              print(f"after all-visible share {a_share:.4f} is below 0.95")
+              sys.exit(1)
+          PY
+
+      - name: Notify on failure (email)
+        if: failure()
+        env:
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          ALERT_FROM: ${{ secrets.ALERT_FROM }}
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: |
+          python3 pipeline/alert_email.py \
+            --title "[URGENT] LiterView papers vacuum FAILED" \
+            --body "vacuum.yml failed, so the papers table was not vacuumed today, or fewer than 95 percent of its pages are all-visible afterwards. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
