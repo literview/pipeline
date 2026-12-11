@@ -576,21 +576,3 @@ def save_summary(conn, paper_id: str, summary: dict, model: str) -> None:
          psycopg2.extras.Json(summary.get("methodology")),
          psycopg2.extras.Json(summary.get("data")),
          summary.get("key_finding"), summary.get("limitations")])
-
-
-def save_rankings(conn, date: str, discipline_id: str | None, rankings: list[dict]) -> None:
-    """Save daily rankings for a discipline."""
-    for r in rankings:
-        execute_write(conn,
-            """INSERT INTO daily_rankings (paper_id, ranking_date, discipline_id, rank_position, score, score_breakdown)
-               VALUES (%s, %s, %s, %s, %s, %s)
-               ON CONFLICT (paper_id, ranking_date, discipline_id) DO UPDATE SET
-               rank_position = EXCLUDED.rank_position, score = EXCLUDED.score, score_breakdown = EXCLUDED.score_breakdown""",
-            [r["paper_id"], date, discipline_id, r["rank"], r["score"],
-             psycopg2.extras.Json(r.get("breakdown"))])
-
-
-def update_paper_latest_rank(conn, paper_id: str, rank: int, score: float) -> None:
-    """Update denormalized rank on papers table."""
-    execute_write(conn, "UPDATE papers SET latest_rank = %s, latest_score = %s WHERE id = %s",
-                  [rank, score, paper_id])
