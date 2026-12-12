@@ -1,8 +1,16 @@
 name: Classify Papers
 
+# The daily schedule is the backstop: it is the only run that also takes the no-abstract fallback.
+# A run after every completed Paper Ingestion run (workflow_run) carries the embed and student steps,
+# so a newly ingested paper is tagged within minutes instead of up to a day later.
 on:
   schedule:
     - cron: '30 5 * * *'
+  # No conclusion filter: a failed or cancelled ingestion may still have inserted papers,
+  # and the student touches only untagged papers.
+  workflow_run:
+    workflows: ["Paper Ingestion"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       limit:
@@ -126,8 +134,11 @@ jobs:
       # relabelled by the student, so the fallback waits 7 days for the student first. It takes
       # every untagged paper without an abstract, and a paper with one only when it is still
       # untagged 7 days after created_at (the safety net for a student that keeps failing).
+      # Not after an ingestion: there the fallback would label papers without an abstract minutes after
+      # insert, before Abstract Recovery (every 2 hours) can fill them, and the student never relabels them.
+      # The daily scheduled run keeps the fallback.
       - name: Classify remaining (keyword + embedding fallback for no-abstract)
-        if: always()
+        if: ${{ always() && github.event_name != 'workflow_run' }}
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         working-directory: pipeline
