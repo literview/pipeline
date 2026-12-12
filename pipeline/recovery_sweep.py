@@ -11,7 +11,7 @@ Env (GHA secrets): DATABASE_URL, S2_API_KEY[, S2_API_KEY_2...], OPENALEX_EMAIL,
 CROSSREF_EMAIL, UNPAYWALL_EMAIL.
 
 Usage:
-    python recovery_sweep.py [--limit 3000] [--dry-run]
+    python recovery_sweep.py [--limit 400] [--dry-run]
 """
 from __future__ import annotations
 
@@ -92,13 +92,14 @@ def collect_s2_keys() -> list[str]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--limit", type=int, default=3000,
-                    help="Max fresh papers to process this run")
+    ap.add_argument("--limit", type=int, default=400,
+                    help="Max fresh papers to process this run (400 keeps a run to a few minutes; a larger backlog drains over successive two-hourly runs)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
     conn = get_client()
     papers = execute(conn, SELECT_FRESH, [args.limit])
+    conn.commit()  # end the read transaction; the connection then idles through the fetch phase
     print(f"[recovery] {len(papers)} fresh papers without abstract (state IS NULL)")
     if not papers:
         conn.close()
@@ -112,7 +113,15 @@ def main() -> None:
           f"dry_run={args.dry_run}")
 
     stats = ar.recover_batch(conn, papers, s2_keys=keys, email=email,
-                             dry_run=args.dry_run)
+                             dry_run=args.dry_run, reconnect=get_client)
+
+    # The fetch phase can run for minutes, and recover_batch may have replaced its own connection
+    # after a drop; the queries below use a fresh one rather than the possibly-dead original.
+    try:
+        conn.close()
+    except Exception:
+        pass
+    conn = get_client()
 
     print("[recovery] summary:")
     for k in sorted(stats):

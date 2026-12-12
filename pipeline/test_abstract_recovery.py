@@ -127,6 +127,65 @@ check("an NBER abstract is written with its sentence joins spaced",
       by_id.get("p1") == JOINED.replace("prices.Using", "prices. Using"))
 check("a non-NBER abstract is written as recovered", by_id.get("p2") == JOINED)
 
+# ── recover_batch: a connection dropped during the fetch phase is replaced (2026-12-12) ─
+import psycopg2  # noqa: E402
+
+
+class _Conn:
+    def __init__(self, name, dead=False):
+        self.name, self.dead, self.closed = name, dead, False
+
+    def close(self):
+        self.closed = True
+
+
+def _resolve(conn, ids):
+    if conn.dead:
+        raise psycopg2.OperationalError("SSL connection has been closed unexpectedly")
+    return {str(i): i for i in ids}
+
+
+def _write(conn, sql, params):
+    if conn.dead:
+        raise psycopg2.OperationalError("SSL connection has been closed unexpectedly")
+    written.append((conn.name, params))
+
+
+def _run(conn, reconnect):
+    ar.s2_batch = lambda dois, keys, rate=1.1: {"10.1/a": "z" * 300}
+    ar.resolve_paper_ids, ar.execute_write = _resolve, _write
+    try:
+        return ar.recover_batch(conn, [{"id": "p1", "doi": "10.1/a", "title": "A"},
+                                       {"id": "p2", "doi": "10.1/b", "title": "B"}],
+                                rest_rate=0, reconnect=reconnect)
+    finally:
+        ar.s2_batch, ar.resolve_paper_ids, ar.execute_write = real
+
+
+real_fetch = (ar.fetch_crossref, ar.fetch_unpaywall)
+ar.fetch_crossref = lambda client, doi: None
+ar.fetch_unpaywall = lambda client, doi, email: None
+try:
+    written = []
+    fresh = []
+    old = _Conn("old", dead=True)
+    stats = _run(old, lambda: fresh.append(_Conn(f"new{len(fresh)}")) or fresh[-1])
+    check("a dead connection is reconnected once, not once per call", len(fresh) == 1 and stats.get("db_reconnect") == 1)
+    check("the dead connection is closed", old.closed)
+    check("the abstract and the residual state are both written on the new connection",
+          [w[0] for w in written] == ["new0", "new0"] and stats.get("recovered_semantic_scholar") == 1
+          and stats.get("residual") == 1)
+
+    written = []
+    raised = False
+    try:
+        _run(_Conn("old", dead=True), None)
+    except psycopg2.OperationalError:
+        raised = True
+    check("without reconnect a dropped connection still raises", raised and written == [])
+finally:
+    ar.fetch_crossref, ar.fetch_unpaywall = real_fetch
+
 # ── summary ──────────────────────────────────────────────────────────────────
 print()
 if _failures:

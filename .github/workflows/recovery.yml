@@ -12,7 +12,7 @@ on:
       limit:
         description: 'Max papers to process this run'
         required: false
-        default: '3000'
+        default: '400'
         type: string
       dry_run:
         description: 'Dry run (no DB writes)'
@@ -56,7 +56,7 @@ jobs:
         working-directory: pipeline
         run: >
           python recovery_sweep.py
-          --limit ${{ inputs.limit || '3000' }}
+          --limit ${{ inputs.limit || '400' }}
           ${{ inputs.dry_run == true && '--dry-run' || '' }}
 
       - name: Notify on failure (email)

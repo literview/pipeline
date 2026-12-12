@@ -28,9 +28,15 @@ from collections import Counter
 from urllib.parse import quote
 
 import httpx
+import psycopg2
 import requests
 
 from db import execute_write, resolve_paper_ids
+
+# A connection that sat idle through the fetch phase can be dropped by the server side
+# ("SSL connection has been closed unexpectedly"); 2026-12-11 failed ten runs in a row this way
+# when a 1,300-paper backlog stretched the CrossRef/Unpaywall loop past ten minutes.
+_CONN_LOST = (psycopg2.OperationalError, psycopg2.InterfaceError)
 from nber_abstract import nber_abstract
 from text_norm import is_truncated_preview
 
@@ -213,9 +219,15 @@ def fetch_unpaywall(client: httpx.Client, doi: str, email: str) -> str | None:
 def recover_batch(conn, papers: list[dict], *, s2_keys: list[str] | None = None,
                   email: str | None = None, dry_run: bool = False,
                   set_state: bool = True, s2_rate: float = 1.1,
-                  rest_rate: float = 0.34) -> dict:
+                  rest_rate: float = 0.34, reconnect=None) -> dict:
     """papers: [{id, doi, title}]. Recover via S2 → CrossRef → Unpaywall,
-    write abstracts, and mark the residual with abstract_recovery_state."""
+    write abstracts, and mark the residual with abstract_recovery_state.
+
+    reconnect: optional zero-argument callable returning a fresh connection. When given, a DB call
+    that finds the connection lost opens a new one and retries that call once (every DB call here
+    is idempotent: the abstract UPDATE, the state UPDATE, and the id resolve). The caller's `conn`
+    object is not replaced, so a caller that passes `reconnect` opens its own fresh connection for
+    any DB work after this returns."""
     by_doi: dict[str, dict] = {}
     for p in papers:
         d = normalize_doi(p.get("doi"))
@@ -225,13 +237,29 @@ def recover_batch(conn, papers: list[dict], *, s2_keys: list[str] | None = None,
     stats: Counter = Counter()
     done: set[str] = set()
 
+    def _db(fn, *args):
+        """fn(conn, *args), reconnecting and retrying once when the connection was lost."""
+        nonlocal conn
+        try:
+            return fn(conn, *args)
+        except _CONN_LOST:
+            if reconnect is None:
+                raise
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = reconnect()
+            stats["db_reconnect"] += 1
+            return fn(conn, *args)
+
     def _live_id(pid: str):
         """The paper this snapshotted id now denotes -- itself, its merge winner, or None if it is
         gone. `by_doi` was built by a SELECT taken before the (slow) network fetches; a merge landing
         in between DELETEs the loser row, and `UPDATE papers ... WHERE id = <loser>` then matches ZERO
         rows and SILENTLY discards the abstract we just paid an API call for. Resolving through
         paper_redirects sends it to the winner instead."""
-        return resolve_paper_ids(conn, [pid]).get(str(pid))
+        return _db(resolve_paper_ids, [pid]).get(str(pid))
 
     def _write(doi: str, abstract: str, source: str) -> bool:
         ok, why = is_valid_abstract(abstract, by_doi[doi]["title"])
@@ -246,7 +274,7 @@ def recover_batch(conn, papers: list[dict], *, s2_keys: list[str] | None = None,
             if str(pid) != str(by_doi[doi]["id"]):
                 stats["repointed_through_merge"] += 1
             # NBER abstracts lose the space between sentences (nber_abstract.py).
-            execute_write(conn, UPDATE_SQL, [nber_abstract(abstract, doi), source, pid])
+            _db(execute_write, UPDATE_SQL, [nber_abstract(abstract, doi), source, pid])
         done.add(doi)
         stats[f"recovered_{source}"] += 1
         return True
@@ -281,7 +309,7 @@ def recover_batch(conn, papers: list[dict], *, s2_keys: list[str] | None = None,
         # snapshotted before the fetch phase). A paper that vanished entirely simply has no state to
         # set.
         residual_ids = [by_doi[d]["id"] for d in by_doi if d not in done]
-        live = resolve_paper_ids(conn, residual_ids) if (residual_ids and not dry_run) else {}
+        live = _db(resolve_paper_ids, residual_ids) if (residual_ids and not dry_run) else {}
         for doi in by_doi:
             if doi in done:
                 continue
@@ -292,7 +320,7 @@ def recover_batch(conn, papers: list[dict], *, s2_keys: list[str] | None = None,
                 if pid is None:
                     stats["paper_gone"] += 1
                     continue
-                execute_write(conn, STATE_SQL, [state_for(doi), pid])
+                _db(execute_write, STATE_SQL, [state_for(doi), pid])
 
     stats["processed"] = len(by_doi)
     return dict(stats)
