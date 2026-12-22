@@ -159,6 +159,16 @@ MEMO_SEP = "\n\n---\n\n"
 BUMP_SQL = ("INSERT INTO library_version (user_id, v) VALUES (%s, 1) "
             "ON CONFLICT (user_id) DO UPDATE SET v = library_version.v + 1 RETURNING v")
 
+# ios-request #47 (docs/ledger/ios47-upvote-fold.md; owner 2026-12-21, IOS47_UPVOTE_DECISION_20261221 `convert`
+# 가): an item without a corpus paper may hold the user's own mark in `library_items.upvoted_at` (migration 123,
+# whose CHECK library_items_upvoted_at_ext_only allows it only while paper_id is NULL). When the item gains its
+# corpus paper (case 3) or folds into the user's corpus item (case 4), the mark becomes the user's corpus upvote
+# dated at the mark. ON CONFLICT DO NOTHING: a user who already upvoted the paper keeps one row and its own date.
+# Read and written in SQL, as `starred` is, so the row tuple the drain passes stays as it is.
+CONVERT_MARK_SQL = ("INSERT INTO paper_upvotes (user_id, paper_id, created_at) "
+                    "SELECT user_id, %s, upvoted_at FROM library_items "
+                    "WHERE id = %s AND upvoted_at IS NOT NULL ON CONFLICT DO NOTHING")
+
 
 # The A5 scope gate, mirrored from lib/queries.ts `inScopePaper()`. A paper is publicly
 # reachable iff it links to an in-scope discipline; out-of-scope papers stay in the DB but 404.
@@ -474,7 +484,8 @@ def _restamp_ink(cur, user: str, from_item, to_item, max_version: int | None = N
 def _merge_library_user(cur, user: str, loser: str, winner: str, *,
                         collections: bool = False, merged_into: bool = False,
                         page_edits: bool | None = None, ink: bool | None = None,
-                        meta_override: bool | None = None) -> dict[str, int]:
+                        meta_override: bool | None = None,
+                        upvoted_at: bool | None = None) -> dict[str, int]:
     """One user's library rows, loser paper -> winner paper. See module header for why this
     cannot use the generic delete-colliding policy.
 
@@ -492,7 +503,7 @@ def _merge_library_user(cur, user: str, loser: str, winner: str, *,
     w_row = cur.fetchone()
     return _fold_library_rows(cur, user, l_row, w_row, winner, v, collections=collections,
                               merged_into=merged_into, page_edits=page_edits, ink=ink,
-                              meta_override=meta_override)
+                              meta_override=meta_override, upvoted_at=upvoted_at)
 
 
 def fold_overrides(w_override, l_override, w_live: bool):
@@ -511,7 +522,8 @@ def fold_overrides(w_override, l_override, w_live: bool):
 def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None, v: int, *,
                        collections: bool = False, merged_into: bool = False,
                        page_edits: bool | None = None, ink: bool | None = None,
-                       meta_override: bool | None = None) -> dict[str, int]:
+                       meta_override: bool | None = None,
+                       upvoted_at: bool | None = None) -> dict[str, int]:
     """Steps (2)-(4e) of the per-user library merge, on rows the caller has already read AFTER
     taking the user's counter lock (BUMP_SQL). Two callers: `_merge_library_user` (corpus merge —
     loser and winner rows are both paper-backed) and `pipeline/drain_capture_queue.py` (W-E3
@@ -523,7 +535,8 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
     row points at; `v` is the already-bumped version. `page_edits` is the 052 capability flag
     (None = probe it in (4c)); `ink` says whether `ink_ops` exists (None = probe it in case (4));
     `meta_override` says whether `library_items.meta_override` exists (migration 109; None = probe
-    it in case (4)), and the drain passes none of the three.
+    it in case (4)); `upvoted_at` says whether `library_items.upvoted_at` exists (migration 123; None =
+    probe it in case (3) or (4), CONVERT_MARK_SQL), and the drain passes none of the four.
     A surviving row that points at a corpus
     paper never carries `ext_meta` (039: NULL when paper_id is set), so step (3) clears it on the
     re-point and step (4) never copies an external row's `ext_meta` onto the winner. Both are
@@ -536,7 +549,8 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
            "source_records_composed": 0, "raw_dropped": 0, "zotero_skipped": 0,
            "citekeys_moved": 0, "citekeys_dropped": 0, "server_fetches_moved": 0,
            "ink_moved": 0, "ink_restamped": 0, "annotations_kept": 0, "kept_file_mismatch": 0,
-           "overrides_folded": 0, "capture_ids_moved": 0, "attach_claims_left": 0}
+           "overrides_folded": 0, "capture_ids_moved": 0, "attach_claims_left": 0,
+           "upvotes_converted": 0}
     l_id, l_live, l_star, l_read, l_memo, l_added, l_ext = l_row
     w = w_row
 
@@ -555,8 +569,18 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
 
     # (3) Live loser, no winner row for this user: a plain re-point. The version bump is NOT
     # optional — paper_id changed, so the client must re-pull the row.
+    # The item's mark (ios-request #47) becomes the user's corpus upvote first and is cleared in the
+    # re-point statement itself, so the CHECK never sees a paper beside a mark.
     if w is None:
-        cur.execute("UPDATE library_items SET paper_id = %s, ext_meta = NULL, version = %s, "
+        clear = ""
+        if winner_paper_id is not None:
+            if upvoted_at is None:
+                upvoted_at = has_column(cur, "library_items", "upvoted_at")
+            if upvoted_at:
+                cur.execute(CONVERT_MARK_SQL, [winner_paper_id, l_id])
+                out["upvotes_converted"] += cur.rowcount
+                clear = "upvoted_at = NULL, "
+        cur.execute("UPDATE library_items SET paper_id = %s, ext_meta = NULL, " + clear + "version = %s, "
                     "updated_at = now() WHERE id = %s", [winner_paper_id, v, l_id])
         out["repointed"] += 1
         return out
@@ -583,6 +607,21 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
                           added_at = %s, deleted_at = NULL, version = %s, updated_at = now()
                     WHERE id = %s""", [star, read, memo, ext, added, v, w_id])
     out["field_merged"] += 1
+
+    # The loser's mark (ios-request #47): onto the kept item's paper as the user's corpus upvote, dated at the mark;
+    # (4d) clears it on the tombstone. The survivor's version is already v (the UPDATE above).
+    if upvoted_at is None:
+        upvoted_at = has_column(cur, "library_items", "upvoted_at")
+    if upvoted_at:
+        if winner_paper_id is not None:
+            cur.execute(CONVERT_MARK_SQL, [winner_paper_id, l_id])
+            out["upvotes_converted"] += cur.rowcount
+        else:
+            # Two rows without a paper: the kept row takes the earlier of the two marks. Unreachable from
+            # today's callers (the corpus merge and the drain both pass the winner's paper); kept so the
+            # rule matches lib/library/item-merge.ts, which does meet two external items.
+            cur.execute("UPDATE library_items w SET upvoted_at = LEAST(w.upvoted_at, l.upvoted_at) "
+                        "FROM library_items l WHERE w.id = %s AND l.id = %s", [w_id, l_id])
 
     # The users' overrides (migration 109, ledger task f07-override-server): the survivor takes the
     # merge of the two items' entries (`fold_overrides`), read by item id here so the row tuple the
@@ -833,13 +872,15 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
     # redirect.
     #
     # Both also clear meta_override (109's CHECK); the survivor already took the loser's entries above.
+    # The loser's mark (ios-request #47) was converted or folded above and is cleared here.
+    clear = "upvoted_at = NULL, " if upvoted_at else ""
     if merged_into:
         cur.execute("UPDATE library_items SET deleted_at = now(), paper_id = NULL, meta_override = NULL, "
-                    "merged_into = %s, version = %s, updated_at = now() WHERE id = %s",
+                    + clear + "merged_into = %s, version = %s, updated_at = now() WHERE id = %s",
                     [w_id, v, l_id])
     else:
         cur.execute("UPDATE library_items SET deleted_at = now(), paper_id = NULL, meta_override = NULL, "
-                    "version = %s, updated_at = now() WHERE id = %s", [v, l_id])
+                    + clear + "version = %s, updated_at = now() WHERE id = %s", [v, l_id])
     out["tombstoned"] += 1
     return out
 
@@ -1077,6 +1118,7 @@ def merge_library_items(cur, loser: str, winner: str) -> dict[str, int]:
     page_edits = has_column(cur, "reading_state", "page_edits")   # 052
     ink = has_table(cur, "public.ink_ops")                        # ink-migration
     meta_override = has_column(cur, "library_items", "meta_override")   # 109 (f07-override-server)
+    upvoted_at = has_column(cur, "library_items", "upvoted_at")         # 123 (ios47-upvote-fold)
 
     cur.execute("SELECT DISTINCT user_id FROM library_items WHERE paper_id = %s ORDER BY user_id",
                 [loser])
@@ -1085,7 +1127,7 @@ def merge_library_items(cur, loser: str, winner: str) -> dict[str, int]:
     for u in users:
         merged = _merge_library_user(cur, u, loser, winner, collections=collections,
                                      merged_into=merged_into, page_edits=page_edits, ink=ink,
-                                     meta_override=meta_override)
+                                     meta_override=meta_override, upvoted_at=upvoted_at)
         for k, n in merged.items():
             total[k] = total.get(k, 0) + n
     return total

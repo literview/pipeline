@@ -135,6 +135,7 @@ import unicodedata
 from pathlib import Path
 
 import psycopg2
+import psycopg2.errors
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -728,10 +729,17 @@ def set_card(cur, item_id: str, version: int, paper: dict) -> None:
                            paper.get("source"), version, item_id])
 
 
+# The CHECK of migration 123 (ios-request #47): a mark only while paper_id is NULL.
+UPVOTE_CHECK = "library_items_upvoted_at_ext_only"
+
+
 def link_item(cur, qid: str, item_id: str, user: str, paper: str, *,
-              collections: bool, merged_into: bool, say=print) -> str:
+              collections: bool, merged_into: bool, say=print, from_import: bool = False) -> str:
     """Point the user's external row at `paper`, folding it into the row they already hold when
-    there is one. BUMP FIRST (lock order). Returns 'linked' or 'merged'."""
+    there is one. BUMP FIRST (lock order). Returns 'linked' or 'merged', or 'pending' when the fold
+    broke the upvote CHECK (a path that set paper_id and left the item's mark): that row only is
+    rolled back to a savepoint and left for the next run, and the run goes on. A fold that turned the
+    item's mark into a corpus upvote queues the paper's page for revalidation after commit."""
     cur.execute(BUMP_SQL, [user])
     v = cur.fetchone()[0]
     cur.execute(f"SELECT {FOLD_COLS} FROM library_items WHERE user_id = %s AND paper_id = %s",
@@ -748,8 +756,20 @@ def link_item(cur, qid: str, item_id: str, user: str, paper: str, *,
         _resolve(cur, qid, "linked")
         return "linked"
 
-    stats = _fold_library_rows(cur, user, l_row, w_row, paper, v,
-                               collections=collections, merged_into=merged_into)
+    cur.execute("SAVEPOINT link_fold")
+    try:
+        stats = _fold_library_rows(cur, user, l_row, w_row, paper, v,
+                                   collections=collections, merged_into=merged_into)
+    except psycopg2.errors.CheckViolation as e:
+        if getattr(getattr(e, "diag", None), "constraint_name", None) != UPVOTE_CHECK:
+            raise
+        cur.execute("ROLLBACK TO SAVEPOINT link_fold")
+        # ids only: an import row's log must not carry its title, DOI or arXiv id
+        print(f"  [warn]    queue={qid} item={item_id} the fold broke {UPVOTE_CHECK}; left pending")
+        return "pending"
+    cur.execute("RELEASE SAVEPOINT link_fold")
+    if stats.get("upvotes_converted"):
+        queue_revalidate(paper, from_import=from_import)
     if w_row is None:
         say(f"  [linked]  queue={qid} paper={paper} v={v}")
         _resolve(cur, qid, "linked")
@@ -955,7 +975,8 @@ def process_row(conn, *, collections: bool, merged_into: bool, dry_run: bool,
             say(f"  [{outcome}]  queue={qid} paper={paper}")
             return qid, outcome
         return qid, link_item(cur, qid, item_id, user, paper,
-                              collections=collections, merged_into=merged_into, say=say)
+                              collections=collections, merged_into=merged_into, say=say,
+                              from_import=bool(is_import))
 
     # (ii) a miss with no stored record — resolve it here (the route's chain was killed, or no
     # route ran at all, as for a row created before this feature shipped)
@@ -1046,15 +1067,27 @@ def process_row(conn, *, collections: bool, merged_into: bool, dry_run: bool,
         set_card(cur, item_id, v, card)
         set_resolution(cur, item_id, v, "resolved", source=resolved_source)
     outcome = link_item(cur, qid, item_id, user, paper_id,
-                        collections=collections, merged_into=merged_into, say=say)
+                        collections=collections, merged_into=merged_into, say=say,
+                        from_import=bool(is_import))
     say(f"  [ingest]  queue={qid} paper={paper_id} inserted={inserted} "
           f"source={resolved_source} discipline={','.join(slugs) or '-'}({linked_disc})")
     if inserted:
-        _revalidate_after_commit.append((paper_id, bool(is_import)))
+        queue_revalidate(paper_id, from_import=bool(is_import))
     return qid, outcome
 
 
-_revalidate_after_commit: list[tuple[str, bool]] = []   # (paper id, inserted by an import row)
+_revalidate_after_commit: list[tuple[str, bool]] = []   # (paper id, queued by an import row)
+
+
+def queue_revalidate(paper_id: str, *, from_import: bool = False) -> None:
+    """Queue one POST per paper per run: a newly inserted paper, or a paper whose upvote count a
+    converted mark raised (ios-request #47); a paper already queued is not queued again."""
+    pid = str(paper_id)
+    for i, (queued, imp) in enumerate(_revalidate_after_commit):
+        if queued == pid:
+            _revalidate_after_commit[i] = (queued, imp or from_import)   # an import's paper is never named
+            return
+    _revalidate_after_commit.append((pid, bool(from_import)))
 
 
 # ── the run ──────────────────────────────────────────────────────────────────
