@@ -485,7 +485,8 @@ def _merge_library_user(cur, user: str, loser: str, winner: str, *,
                         collections: bool = False, merged_into: bool = False,
                         page_edits: bool | None = None, ink: bool | None = None,
                         meta_override: bool | None = None,
-                        upvoted_at: bool | None = None) -> dict[str, int]:
+                        upvoted_at: bool | None = None,
+                        page_margins: bool | None = None) -> dict[str, int]:
     """One user's library rows, loser paper -> winner paper. See module header for why this
     cannot use the generic delete-colliding policy.
 
@@ -503,7 +504,8 @@ def _merge_library_user(cur, user: str, loser: str, winner: str, *,
     w_row = cur.fetchone()
     return _fold_library_rows(cur, user, l_row, w_row, winner, v, collections=collections,
                               merged_into=merged_into, page_edits=page_edits, ink=ink,
-                              meta_override=meta_override, upvoted_at=upvoted_at)
+                              meta_override=meta_override, upvoted_at=upvoted_at,
+                              page_margins=page_margins)
 
 
 def fold_overrides(w_override, l_override, w_live: bool):
@@ -523,7 +525,8 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
                        collections: bool = False, merged_into: bool = False,
                        page_edits: bool | None = None, ink: bool | None = None,
                        meta_override: bool | None = None,
-                       upvoted_at: bool | None = None) -> dict[str, int]:
+                       upvoted_at: bool | None = None,
+                       page_margins: bool | None = None) -> dict[str, int]:
     """Steps (2)-(4e) of the per-user library merge, on rows the caller has already read AFTER
     taking the user's counter lock (BUMP_SQL). Two callers: `_merge_library_user` (corpus merge —
     loser and winner rows are both paper-backed) and `pipeline/drain_capture_queue.py` (W-E3
@@ -536,7 +539,9 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
     (None = probe it in (4c)); `ink` says whether `ink_ops` exists (None = probe it in case (4));
     `meta_override` says whether `library_items.meta_override` exists (migration 109; None = probe
     it in case (4)); `upvoted_at` says whether `library_items.upvoted_at` exists (migration 123; None =
-    probe it in case (3) or (4), CONVERT_MARK_SQL), and the drain passes none of the four.
+    probe it in case (3) or (4), CONVERT_MARK_SQL); `page_margins` says whether
+    `reading_state.page_margins` exists (migration 124; None = probe it in (4c)); the drain passes
+    none of the five.
     A surviving row that points at a corpus
     paper never carries `ext_meta` (039: NULL when paper_id is set), so step (3) clears it on the
     re-point and step (4) never copies an external row's `ext_meta` onto the winner. Both are
@@ -706,27 +711,44 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
     # moves or is picked from; then the value whose file_id is K wins, else the winner's, else the
     # loser's (`pick_page_edits`). Guarded by has_column so a merge before 052 is applied still runs;
     # probed here when the caller did not (drain_capture_queue.py calls this function without the flag).
+    # page_margins (124, page-margins-migration) is copied by the same rule through the same two
+    # functions, which read only file_id: one stored value, never a per-side union; same has_column guard.
     if page_edits is None:
         page_edits = has_column(cur, "reading_state", "page_edits")
-    rs_cols = "page, scroll_frac, updated_at" + (", page_edits" if page_edits else "")
+    if page_margins is None:
+        page_margins = has_column(cur, "reading_state", "page_margins")
+    rs_cols = ("page, scroll_frac, updated_at" + (", page_edits" if page_edits else "")
+               + (", page_margins" if page_margins else ""))
+    i_edits = 3
+    i_margins = 4 if page_edits else 3
     cur.execute(f"SELECT {rs_cols} FROM reading_state "
                 "WHERE user_id = %s AND library_item_id = %s", [user, l_id])
     rl = cur.fetchone()
     if rl:
-        l_edits = rl[3] if page_edits else None
+        l_edits = rl[i_edits] if page_edits else None
         l_restamped = restamp_page_edits(l_edits, plan["sameFileIds"], k)
+        l_margins = rl[i_margins] if page_margins else None
+        l_margins_restamped = restamp_page_edits(l_margins, plan["sameFileIds"], k)
         cur.execute(f"SELECT {rs_cols} FROM reading_state WHERE user_id = %s AND library_item_id = %s",
                     [user, w_id])
         rw = cur.fetchone()
+
+        def as_json(val):
+            # SQL NULL for a null value, never JSON 'null', which both columns' CHECKs refuse
+            return None if val is None else json.dumps(val)
+
         if rw is None:
+            # `version` only, never `updated_at`, as below; each value rewritten only when its
+            # re-stamp changed it.
+            sets, args = ["library_item_id = %s", "version = %s"], [w_id, v]
             if l_restamped is not l_edits:
-                # `version` only, never `updated_at`, as below.
-                cur.execute("UPDATE reading_state SET library_item_id = %s, version = %s, page_edits = %s::jsonb "
-                            "WHERE user_id = %s AND library_item_id = %s",
-                            [w_id, v, json.dumps(l_restamped), user, l_id])
-            else:
-                cur.execute("UPDATE reading_state SET library_item_id = %s, version = %s "
-                            "WHERE user_id = %s AND library_item_id = %s", [w_id, v, user, l_id])
+                sets.append("page_edits = %s::jsonb")
+                args.append(as_json(l_restamped))
+            if l_margins_restamped is not l_margins:
+                sets.append("page_margins = %s::jsonb")
+                args.append(as_json(l_margins_restamped))
+            cur.execute(f"UPDATE reading_state SET {', '.join(sets)} "
+                        "WHERE user_id = %s AND library_item_id = %s", args + [user, l_id])
             out["reading_state_moved"] = 1
         else:
             # loser copy is the fresher read, and a real position
@@ -736,13 +758,18 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
                                 WHERE user_id = %s AND library_item_id = %s""",
                             [rl[0], rl[1], rl[2], v, user, w_id])
                 out["reading_state_moved"] = 1
-            if page_edits:
+            if page_edits or page_margins:
                 # `version` only, never `updated_at`: the (4r) reason, and updated_at is what the
                 # position comparison above reads.
-                pick = pick_page_edits(rw[3], l_restamped, k)
-                cur.execute("UPDATE reading_state SET page_edits = %s::jsonb, version = %s "
-                            "WHERE user_id = %s AND library_item_id = %s",
-                            [None if pick is None else json.dumps(pick), v, user, w_id])
+                sets, args = ["version = %s"], [v]
+                if page_edits:
+                    sets.append("page_edits = %s::jsonb")
+                    args.append(as_json(pick_page_edits(rw[i_edits], l_restamped, k)))
+                if page_margins:
+                    sets.append("page_margins = %s::jsonb")
+                    args.append(as_json(pick_page_edits(rw[i_margins], l_margins_restamped, k)))
+                cur.execute(f"UPDATE reading_state SET {', '.join(sets)} "
+                            "WHERE user_id = %s AND library_item_id = %s", args + [user, w_id])
             cur.execute("DELETE FROM reading_state WHERE user_id = %s AND library_item_id = %s",
                         [user, l_id])
 
@@ -1119,6 +1146,7 @@ def merge_library_items(cur, loser: str, winner: str) -> dict[str, int]:
     ink = has_table(cur, "public.ink_ops")                        # ink-migration
     meta_override = has_column(cur, "library_items", "meta_override")   # 109 (f07-override-server)
     upvoted_at = has_column(cur, "library_items", "upvoted_at")         # 123 (ios47-upvote-fold)
+    page_margins = has_column(cur, "reading_state", "page_margins")     # 124 (page-margins-migration)
 
     cur.execute("SELECT DISTINCT user_id FROM library_items WHERE paper_id = %s ORDER BY user_id",
                 [loser])
@@ -1127,7 +1155,8 @@ def merge_library_items(cur, loser: str, winner: str) -> dict[str, int]:
     for u in users:
         merged = _merge_library_user(cur, u, loser, winner, collections=collections,
                                      merged_into=merged_into, page_edits=page_edits, ink=ink,
-                                     meta_override=meta_override, upvoted_at=upvoted_at)
+                                     meta_override=meta_override, upvoted_at=upvoted_at,
+                                     page_margins=page_margins)
         for k, n in merged.items():
             total[k] = total.get(k, 0) + n
     return total
