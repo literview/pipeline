@@ -417,14 +417,53 @@ def plan_annotations(keep_id, other_ids, files, buckets) -> dict:
 
 
 def restamp_page_edits(value, same_file_ids, kept_file_id):
-    """A page_edits value of the merged-away item whose file_id names a file holding K's PDF, as a
-    copy re-stamped to K; anything else, or K None, is returned as it is (the same object)."""
+    """A page_edits, page_margins or page_blanks value of either item whose file_id names a file holding
+    K's PDF, as a copy re-stamped to K; anything else, or K None, is returned as it is (the same object)."""
     if kept_file_id is None or not isinstance(value, dict):
         return value
     fid = value.get("file_id")
     if not isinstance(fid, str) or _lc(fid) not in {_lc(i) for i in same_file_ids}:
         return value
     return {**value, "file_id": kept_file_id}
+
+
+# The most blank pages a reading_state row holds (lib/library/page-blanks.ts BLANKS_MAX).
+PAGE_BLANKS_MAX = 500
+
+
+def fold_page_blanks(w_val, l_val, keep):
+    """Pass (4c)'s `reading_state.page_blanks` when both rows exist (migration 126, ios-request #41;
+    docs/ledger/ios41-blank-merge.md, "The rule"): `foldPageBlanks` of lib/library/page-blanks.ts, and
+    both read lib/library/page-blanks-fold.vectors.json. The two values are already re-stamped to K
+    (`restamp_page_edits`). One value None: the other. Else P is the value that shows on K (made on K,
+    then on no named file, then on another file), the winner's on a tie. Both on K or on no named file,
+    with K known, or both on one file: every entry of P and the other value's entries whose number P does
+    not hold, on K when either value names it. Values of two PDFs, a union of more than PAGE_BLANKS_MAX
+    entries, and a value of another shape: P whole."""
+    if w_val is None or l_val is None:
+        return w_val if w_val is not None else l_val
+    if not all(isinstance(x, dict) and isinstance(x.get("blanks"), dict) for x in (w_val, l_val)):
+        return w_val
+
+    def rank(val) -> int:
+        fid = val.get("file_id", "")
+        if fid is None:
+            return 1
+        return 0 if keep is not None and isinstance(fid, str) and _lc(fid) == _lc(keep) else 2
+
+    r_w, r_l = rank(w_val), rank(l_val)
+    p, o = (l_val, w_val) if r_l < r_w else (w_val, l_val)
+    f_w, f_l = w_val.get("file_id"), l_val.get("file_id")
+    same_file = isinstance(f_w, str) and isinstance(f_l, str) and _lc(f_w) == _lc(f_l)
+    if not ((keep is not None and r_w < 2 and r_l < 2) or (r_w == 1 and r_l == 1) or same_file):
+        return p
+    blanks = {**o["blanks"], **p["blanks"]}
+    if len(blanks) > PAGE_BLANKS_MAX:
+        # counts only: the drain's log is public
+        print(f"  [warn] a merge of {len(p['blanks'])} and {len(o['blanks'])} blank pages passes "
+              f"{PAGE_BLANKS_MAX}; kept the first")
+        return p
+    return {**p, "file_id": keep if 0 in (r_w, r_l) else p.get("file_id"), "blanks": blanks}
 
 
 # The planner's file input for a fold: every file row of the two items, live or tombstoned, and every
@@ -460,8 +499,8 @@ def _restamp_ink(cur, user: str, from_item, to_item, max_version: int | None = N
     user's counter row, so this transaction holds it before any ink row is touched (the BUMP_SQL lock
     order), and every writer that stamps ink versions takes that row first; the chunk versions come
     from each bump's RETURNING, so they stay fresh after any bump a trigger made. `max_version` keeps
-    only rows at or below it (the resurrect arm). Rows keep their `file_id`: ink paints only on the
-    file it was drawn on (OD-4). Only `user`'s rows move: a row of another account that names this item
+    only rows at or below it (the resurrect arm). Rows keep their `file_id`: a reader paints ink on every
+    live copy of that file's PDF (OD-4, amended 2026-12-28). Only `user`'s rows move: a row of another account that names this item
     (the schema allows it) keeps its item and version, and is counted in a warning. Returns (rows, chunks)."""
     sql = (f"SELECT id, {INK_WEIGHT_SQL} FROM ink_ops WHERE library_item_id = %s AND user_id = %s"
            + (" AND version <= %s" if max_version is not None else "") + " ORDER BY version, id")
@@ -486,7 +525,8 @@ def _merge_library_user(cur, user: str, loser: str, winner: str, *,
                         page_edits: bool | None = None, ink: bool | None = None,
                         meta_override: bool | None = None,
                         upvoted_at: bool | None = None,
-                        page_margins: bool | None = None) -> dict[str, int]:
+                        page_margins: bool | None = None,
+                        page_blanks: bool | None = None) -> dict[str, int]:
     """One user's library rows, loser paper -> winner paper. See module header for why this
     cannot use the generic delete-colliding policy.
 
@@ -505,7 +545,7 @@ def _merge_library_user(cur, user: str, loser: str, winner: str, *,
     return _fold_library_rows(cur, user, l_row, w_row, winner, v, collections=collections,
                               merged_into=merged_into, page_edits=page_edits, ink=ink,
                               meta_override=meta_override, upvoted_at=upvoted_at,
-                              page_margins=page_margins)
+                              page_margins=page_margins, page_blanks=page_blanks)
 
 
 def fold_overrides(w_override, l_override, w_live: bool):
@@ -526,7 +566,8 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
                        page_edits: bool | None = None, ink: bool | None = None,
                        meta_override: bool | None = None,
                        upvoted_at: bool | None = None,
-                       page_margins: bool | None = None) -> dict[str, int]:
+                       page_margins: bool | None = None,
+                       page_blanks: bool | None = None) -> dict[str, int]:
     """Steps (2)-(4e) of the per-user library merge, on rows the caller has already read AFTER
     taking the user's counter lock (BUMP_SQL). Two callers: `_merge_library_user` (corpus merge —
     loser and winner rows are both paper-backed) and `pipeline/drain_capture_queue.py` (W-E3
@@ -540,8 +581,9 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
     `meta_override` says whether `library_items.meta_override` exists (migration 109; None = probe
     it in case (4)); `upvoted_at` says whether `library_items.upvoted_at` exists (migration 123; None =
     probe it in case (3) or (4), CONVERT_MARK_SQL); `page_margins` says whether
-    `reading_state.page_margins` exists (migration 124; None = probe it in (4c)); the drain passes
-    none of the five.
+    `reading_state.page_margins` exists (migration 124; None = probe it in (4c)); `page_blanks` says
+    whether `reading_state.page_blanks`, and `blank_page` with it, exists (migration 126; None = probe
+    it in (4c)); the drain passes none of the six.
     A surviving row that points at a corpus
     paper never carries `ext_meta` (039: NULL when paper_id is set), so step (3) clears it on the
     re-point and step (4) never copies an external row's `ext_meta` onto the winner. Both are
@@ -706,36 +748,60 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
     # the parent item's tombstone (orphan sweep).
     #
     # page_edits (052): its own UPDATE, run whenever both rows exist and independent of the
-    # position comparison, before the loser row is deleted. The loser's value is first re-stamped to
-    # K when it names a file holding K's PDF (MERGE-ANNOT-1, `restamp_page_edits`), whether the row
-    # moves or is picked from; then the value whose file_id is K wins, else the winner's, else the
-    # loser's (`pick_page_edits`). Guarded by has_column so a merge before 052 is applied still runs;
+    # position comparison, before the loser row is deleted. Each item's value is first re-stamped to
+    # K when it names a file holding K's PDF (`restamp_page_edits`; the winner's since ios41-blank-merge,
+    # because K is often the loser's file, also when the loser has no row); then the value whose
+    # file_id is K wins, the winner's first, else the winner's, else the loser's (`pick_page_edits`). Guarded by has_column so a merge before 052 is applied still runs;
     # probed here when the caller did not (drain_capture_queue.py calls this function without the flag).
     # page_margins (124, page-margins-migration) is copied by the same rule through the same two
     # functions, which read only file_id: one stored value, never a per-side union; same has_column guard.
+    # page_blanks (126, ios-request #41) is re-stamped the same way and has its own fold: two values of one
+    # PDF are united (`fold_page_blanks`). blank_page is part of the position and is copied with it. Same guard.
     if page_edits is None:
         page_edits = has_column(cur, "reading_state", "page_edits")
     if page_margins is None:
         page_margins = has_column(cur, "reading_state", "page_margins")
+    if page_blanks is None:
+        page_blanks = has_column(cur, "reading_state", "page_blanks")
     rs_cols = ("page, scroll_frac, updated_at" + (", page_edits" if page_edits else "")
-               + (", page_margins" if page_margins else ""))
+               + (", page_margins" if page_margins else "")
+               + (", page_blanks, blank_page" if page_blanks else ""))
     i_edits = 3
     i_margins = 4 if page_edits else 3
+    i_blanks = i_margins + (1 if page_margins else 0)
+
+    def as_json(val):
+        # SQL NULL for a null value, never JSON 'null', which the columns' CHECKs refuse
+        return None if val is None else json.dumps(val)
+
     cur.execute(f"SELECT {rs_cols} FROM reading_state "
                 "WHERE user_id = %s AND library_item_id = %s", [user, l_id])
     rl = cur.fetchone()
+    view_cols = [c for c, there in (("page_edits", page_edits), ("page_margins", page_margins),
+                                    ("page_blanks", page_blanks)) if there]
+    if not rl and view_cols:
+        # the winner's row stays; its values follow the PDF when K is another copy of it
+        cur.execute(f"SELECT {', '.join(view_cols)} FROM reading_state "
+                    "WHERE user_id = %s AND library_item_id = %s", [user, w_id])
+        sets, args = ["version = %s"], [v]
+        for c, held in zip(view_cols, cur.fetchone() or ()):
+            restamped = restamp_page_edits(held, plan["sameFileIds"], k)
+            if restamped != held:   # by value: one already on K comes back as an equal copy
+                sets.append(f"{c} = %s::jsonb")
+                args.append(as_json(restamped))
+        if len(sets) > 1:
+            cur.execute(f"UPDATE reading_state SET {', '.join(sets)} "
+                        "WHERE user_id = %s AND library_item_id = %s", args + [user, w_id])
     if rl:
         l_edits = rl[i_edits] if page_edits else None
         l_restamped = restamp_page_edits(l_edits, plan["sameFileIds"], k)
         l_margins = rl[i_margins] if page_margins else None
         l_margins_restamped = restamp_page_edits(l_margins, plan["sameFileIds"], k)
+        l_blanks = rl[i_blanks] if page_blanks else None
+        l_blanks_restamped = restamp_page_edits(l_blanks, plan["sameFileIds"], k)
         cur.execute(f"SELECT {rs_cols} FROM reading_state WHERE user_id = %s AND library_item_id = %s",
                     [user, w_id])
         rw = cur.fetchone()
-
-        def as_json(val):
-            # SQL NULL for a null value, never JSON 'null', which both columns' CHECKs refuse
-            return None if val is None else json.dumps(val)
 
         if rw is None:
             # `version` only, never `updated_at`, as below; each value rewritten only when its
@@ -747,27 +813,38 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
             if l_margins_restamped is not l_margins:
                 sets.append("page_margins = %s::jsonb")
                 args.append(as_json(l_margins_restamped))
+            if l_blanks_restamped is not l_blanks:
+                sets.append("page_blanks = %s::jsonb")
+                args.append(as_json(l_blanks_restamped))
             cur.execute(f"UPDATE reading_state SET {', '.join(sets)} "
                         "WHERE user_id = %s AND library_item_id = %s", args + [user, l_id])
             out["reading_state_moved"] = 1
         else:
             # loser copy is the fresher read, and a real position
             if rl[0] is not None and (rw[0] is None or rl[2] > rw[2]):
-                cur.execute("""UPDATE reading_state SET page = %s, scroll_frac = %s,
-                                      updated_at = %s, version = %s
+                blank = ", blank_page = %s::jsonb" if page_blanks else ""
+                cur.execute(f"""UPDATE reading_state SET page = %s, scroll_frac = %s,
+                                      updated_at = %s, version = %s{blank}
                                 WHERE user_id = %s AND library_item_id = %s""",
-                            [rl[0], rl[1], rl[2], v, user, w_id])
+                            [rl[0], rl[1], rl[2], v, *([as_json(rl[i_blanks + 1])] if page_blanks else []),
+                             user, w_id])
                 out["reading_state_moved"] = 1
-            if page_edits or page_margins:
+            if page_edits or page_margins or page_blanks:
                 # `version` only, never `updated_at`: the (4r) reason, and updated_at is what the
                 # position comparison above reads.
                 sets, args = ["version = %s"], [v]
                 if page_edits:
                     sets.append("page_edits = %s::jsonb")
-                    args.append(as_json(pick_page_edits(rw[i_edits], l_restamped, k)))
+                    w_edits = restamp_page_edits(rw[i_edits], plan["sameFileIds"], k)
+                    args.append(as_json(pick_page_edits(w_edits, l_restamped, k)))
                 if page_margins:
                     sets.append("page_margins = %s::jsonb")
-                    args.append(as_json(pick_page_edits(rw[i_margins], l_margins_restamped, k)))
+                    w_margins = restamp_page_edits(rw[i_margins], plan["sameFileIds"], k)
+                    args.append(as_json(pick_page_edits(w_margins, l_margins_restamped, k)))
+                if page_blanks:
+                    w_blanks = restamp_page_edits(rw[i_blanks], plan["sameFileIds"], k)
+                    sets.append("page_blanks = %s::jsonb")
+                    args.append(as_json(fold_page_blanks(w_blanks, l_blanks_restamped, k)))
                 cur.execute(f"UPDATE reading_state SET {', '.join(sets)} "
                             "WHERE user_id = %s AND library_item_id = %s", args + [user, w_id])
             cur.execute("DELETE FROM reading_state WHERE user_id = %s AND library_item_id = %s",
@@ -775,8 +852,9 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
 
     # (4j) ink_ops (INK_V0_DESIGN.md section 1): the loser's ink rows follow it to the winner item, in
     # chunks at their own versions above `v` (`_restamp_ink`), never at `v` itself, which may already
-    # carry a push batch's worth of ink. Each row keeps its `file_id`, so ink drawn on the loser's file
-    # paints only on that file, now a non-primary file of the winner after (4b) (OD-4, no carry-over).
+    # carry a push batch's worth of ink. Each row keeps its `file_id`, and a reader paints it on every live
+    # copy of that file's PDF (OD-4 as amended 2026-12-28, ios-request #41), so it shows on K when the
+    # loser's file is the same PDF and stays unseen beside a K that is another PDF.
     # This runs after the field-merge UPDATE above on purpose: on a resurrect, that UPDATE fires the
     # revive trigger, whose ink arm stamps the winner's own ink, and moving the loser's ink before it
     # would have the trigger stamp the moved rows a second time. Guarded by table existence, so a
@@ -1147,6 +1225,7 @@ def merge_library_items(cur, loser: str, winner: str) -> dict[str, int]:
     meta_override = has_column(cur, "library_items", "meta_override")   # 109 (f07-override-server)
     upvoted_at = has_column(cur, "library_items", "upvoted_at")         # 123 (ios47-upvote-fold)
     page_margins = has_column(cur, "reading_state", "page_margins")     # 124 (page-margins-migration)
+    page_blanks = has_column(cur, "reading_state", "page_blanks")       # 126 (ios41-blank-server)
 
     cur.execute("SELECT DISTINCT user_id FROM library_items WHERE paper_id = %s ORDER BY user_id",
                 [loser])
@@ -1156,7 +1235,7 @@ def merge_library_items(cur, loser: str, winner: str) -> dict[str, int]:
         merged = _merge_library_user(cur, u, loser, winner, collections=collections,
                                      merged_into=merged_into, page_edits=page_edits, ink=ink,
                                      meta_override=meta_override, upvoted_at=upvoted_at,
-                                     page_margins=page_margins)
+                                     page_margins=page_margins, page_blanks=page_blanks)
         for k, n in merged.items():
             total[k] = total.get(k, 0) + n
     return total
