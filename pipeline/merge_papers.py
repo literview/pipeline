@@ -466,6 +466,14 @@ def fold_page_blanks(w_val, l_val, keep):
     return {**p, "file_id": keep if 0 in (r_w, r_l) else p.get("file_id"), "blanks": blanks}
 
 
+def _warn_two_pdfs(kind: str, w_val, l_val) -> None:
+    """One line when pass (4c) keeps one of two values made on different PDFs, so that the case is counted (ledger task
+    merge-different-pdfs). The kind only, no id and no value: the drain's log is public."""
+    fids = [v.get("file_id") if isinstance(v, dict) else None for v in (w_val, l_val)]
+    if all(isinstance(f, str) for f in fids) and _lc(fids[0]) != _lc(fids[1]):
+        print(f"  [warn] a merge kept one of two {kind} values made on different PDFs")
+
+
 # The planner's file input for a fold: every file row of the two items, live or tombstoned, and every
 # row one of their live annotations names, user-scoped, in the shape `plan_annotations` takes.
 PLAN_FILE_KEYS = ("id", "itemId", "md5", "sizeBytes", "isPrimary", "addedAt", "live")
@@ -836,13 +844,16 @@ def _fold_library_rows(cur, user: str, l_row, w_row, winner_paper_id: str | None
                 if page_edits:
                     sets.append("page_edits = %s::jsonb")
                     w_edits = restamp_page_edits(rw[i_edits], plan["sameFileIds"], k)
+                    _warn_two_pdfs("page_edits", w_edits, l_restamped)
                     args.append(as_json(pick_page_edits(w_edits, l_restamped, k)))
                 if page_margins:
                     sets.append("page_margins = %s::jsonb")
                     w_margins = restamp_page_edits(rw[i_margins], plan["sameFileIds"], k)
+                    _warn_two_pdfs("page_margins", w_margins, l_margins_restamped)
                     args.append(as_json(pick_page_edits(w_margins, l_margins_restamped, k)))
                 if page_blanks:
                     w_blanks = restamp_page_edits(rw[i_blanks], plan["sameFileIds"], k)
+                    _warn_two_pdfs("page_blanks", w_blanks, l_blanks_restamped)
                     sets.append("page_blanks = %s::jsonb")
                     args.append(as_json(fold_page_blanks(w_blanks, l_blanks_restamped, k)))
                 cur.execute(f"UPDATE reading_state SET {', '.join(sets)} "
