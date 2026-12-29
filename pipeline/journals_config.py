@@ -160,6 +160,7 @@ JOURNALS_BY_DISCIPLINE = {
         "S53787413": "Journal of Memory and Language",
         "S160573970": "Journal of Organizational Behavior",
         "S29984966": "Journal of Personality and Social Psychology",
+        "S4210191519": "Journal of Psychopathology and Clinical Science",  # Journal of Abnormal Psychology until 2021; ISSN: 2769-7541
         "S156995526": "Journal of Research in Personality",
         "S25746158": "Journal of Vocational Behavior",
         "S114265899": "Memory & Cognition",  # ISSN: 0090-502X
