@@ -84,6 +84,17 @@ def test_month_spans_cover_the_period_once():
         ("2026-11-29", "2026-11-30"), ("2026-12-01", "2026-12-31"), ("2027-01-01", "2027-01-02")]
 
 
+def test_a_short_crossref_answer_is_read_again(monkeypatch):
+    """Crossref can leave records out of a 200 answer; the audit's list must be as long as a second count says."""
+    reads = iter([["10.1/A"], ["10.1/a", "10.1/b"]])
+    monkeypatch.setattr(crossref_read, "_crossref_read", lambda *a: [{"DOI": d} for d in next(reads)])
+    monkeypatch.setattr(crossref_read, "crossref_count", lambda *a: 2)
+    assert len(crossref_read.crossref_whole("w", "2020-07-01", "2020-07-31", "DOI")) == 2
+    monkeypatch.setattr(crossref_read, "_crossref_read", lambda *a: [{"DOI": "10.1/a"}])
+    with pytest.raises(RuntimeError, match="returned 1"):
+        crossref_read.crossref_whole("w", "2020-07-01", "2020-07-31", "DOI")
+
+
 def test_every_configured_journal_has_an_issn_and_no_issn_has_two_owners():
     journals = crossref_read.config_journals()
     crossref_read.attach_issns(journals)

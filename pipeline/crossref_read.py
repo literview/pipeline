@@ -141,9 +141,9 @@ def crossref_items(where: str, start: str, end: str, select: str = CROSSREF_SELE
     key = CACHE / (hashlib.sha1(f"{where}|{start}|{end}|{select}".encode()).hexdigest() + ".json")
     if cache and key.exists() and time.time() - key.stat().st_mtime < CACHE_HOURS * 3600:
         return json.loads(key.read_text(encoding="utf-8"))
-    items = _crossref_read(where, start, end, select)
-    if not cache:
-        return items
+    if not cache:       # the crawl: it reads the same 30 days at every run, so a short answer is made up for by the next
+        return _crossref_read(where, start, end, select)
+    items = crossref_whole(where, start, end, select)
     CACHE.mkdir(parents=True, exist_ok=True)
     part = key.with_suffix(".part")
     part.write_text(json.dumps(items), encoding="utf-8")
@@ -151,10 +151,13 @@ def crossref_items(where: str, start: str, end: str, select: str = CROSSREF_SELE
     return items
 
 
-def _crossref_read(where: str, start: str, end: str, select: str) -> list[dict]:
+def _filter(where: str, start: str, end: str) -> str:
     floor = max(CORPUS_START, (date.fromisoformat(start) - timedelta(days=366)).isoformat())
-    params = {"filter": f"{where},from-created-date:{start},until-created-date:{end},from-pub-date:{floor}",
-              "select": select, "rows": 1000, "cursor": "*"}
+    return f"{where},from-created-date:{start},until-created-date:{end},from-pub-date:{floor}"
+
+
+def _crossref_read(where: str, start: str, end: str, select: str) -> list[dict]:
+    params = {"filter": _filter(where, start, end), "select": select, "rows": 1000, "cursor": "*"}
     if mail():
         params["mailto"] = mail()
     items: list[dict] = []
@@ -164,6 +167,26 @@ def _crossref_read(where: str, start: str, end: str, select: str) -> list[dict]:
         if not m["items"] or len(items) >= m["total-results"]:
             return items
         params["cursor"] = m["next-cursor"]
+
+
+def crossref_count(where: str, start: str, end: str) -> int:
+    params = {"filter": _filter(where, start, end), "rows": 0}
+    if mail():
+        params["mailto"] = mail()
+    return get_json("https://api.crossref.org/works", params)["message"]["total-results"]
+
+
+def crossref_whole(where: str, start: str, end: str, select: str, tries: int = 4) -> list[dict]:
+    """The period's records, checked. Crossref sometimes answers 200 with part of the records left out and a total that
+    agrees with the short list (2026-12-29: 438 of 460, then 460 five times), so the total is asked for again and the
+    list is read again until it is as long; the reads are joined by DOI."""
+    got: dict[str, dict] = {}
+    for _ in range(tries):
+        got.update({it["DOI"].lower(): it for it in _crossref_read(where, start, end, select)})
+        total = crossref_count(where, start, end)
+        if len(got) >= total:
+            return list(got.values())
+    raise RuntimeError(f"Crossref lists {total} records for {start} to {end} and returned {len(got)} in {tries} reads")
 
 
 def read_crossref(journals: list[dict], start: str, end: str, workers: int = 3, select: str = CROSSREF_SELECT,

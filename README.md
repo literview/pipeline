@@ -31,7 +31,7 @@ python audit_coverage.py --arxiv --from 2026-12-01     # the arXiv categories
 python audit_coverage.py --refresh-issns               # after a change of journals_config.py; commit journal_issn_map.json
 ```
 
-Reports go to `coverage_reports/<from>_<to>/` (not committed): `summary.md`, `journals.csv` and `missing.csv`. Crossref answers are cached there for 24 hours, so a second run is quick. Run one audit at a time: Crossref refuses more than three connections.
+Reports go to `coverage_reports/<from>_<to>/` (not committed): `summary.md`, `journals.csv` and `missing.csv`. Crossref answers are cached there for 24 hours, so a second run is quick. Crossref sometimes leaves part of a list out of a normal answer, so every list is checked against a second count and read again when it is short. Run one audit at a time: Crossref refuses more than three connections; if a run stops with HTTP 429, start it again with `--workers 1` and it goes on from the cache.
 
 To bring the missing papers in, read `missing.csv`, then:
 
