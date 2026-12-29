@@ -5,10 +5,21 @@ Fetches papers from arXiv API across multiple categories
 and links them to disciplines.
 """
 import argparse
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
-from db import get_client, upsert_paper, get_disciplines_map
+from db import execute, get_client, upsert_paper, get_disciplines_map
 from ingest import fetch_arxiv, link_arxiv_paper_disciplines, ARXIV_CATEGORIES_TO_FETCH
+
+
+REFRESH_DAYS = 5
+
+
+def to_write(papers: list[dict], stored: set[str], today: date) -> list[dict]:
+    """The fetched papers worth a write: every version not stored yet, and the last REFRESH_DAYS days' papers again for
+    their metadata. The fetch reaches back weeks (arXiv lists a paper held for moderation under its old submission
+    date), so writing all of it on every run would rewrite hundreds of unchanged rows."""
+    since = (today - timedelta(days=REFRESH_DAYS)).isoformat()
+    return [p for p in papers if p["arxiv_id"] not in stored or str(p.get("published_date") or "") >= since]
 
 
 def main():
@@ -41,6 +52,11 @@ def main():
 
     # Save to database
     client = get_client()
+    stored = {r["arxiv_id"] for r in execute(client, "SELECT arxiv_id FROM papers WHERE arxiv_id = ANY(%s)",
+                                             [[p["arxiv_id"] for p in papers]])}
+    fetched = len(papers)
+    papers = to_write(papers, stored, date.today())
+    print(f"[arXiv Ingest] {fetched} fetched, {len(papers)} to write")
     disciplines_map = get_disciplines_map(client)
     print(f"[arXiv Ingest] Loaded {len(disciplines_map)} disciplines")
 

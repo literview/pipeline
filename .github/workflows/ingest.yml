@@ -56,8 +56,9 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           CROSSREF_EMAIL: ${{ secrets.OPENALEX_EMAIL }}
+          OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
         working-directory: pipeline
-        run: python ingest_crossref.py --days ${{ inputs.days || '7' }}
+        run: python ingest_crossref.py --days 30
         continue-on-error: true
 
       - name: Ingest from arXiv
@@ -65,7 +66,7 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         working-directory: pipeline
-        run: python ingest_arxiv.py --max-per-category 50
+        run: python ingest_arxiv.py --max-per-category 300
         continue-on-error: true
 
       # REPORT-ONLY. This step used to run a bare DELETE (`--yes`), which destroyed every FK'd row

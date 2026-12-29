@@ -262,7 +262,7 @@ def reconstruct_abstract(inverted_index: dict | None) -> str | None:
     return " ".join(word for _, word in words)
 
 
-def is_valid_paper(title: str, source: str | None, authors: list) -> bool:
+def is_valid_paper(title: str, source: str | None, authors: list, *, min_title: int = 20) -> bool:
     """
     Validate that this is a real paper, not journal metadata or spurious data.
     Returns False for papers that should be filtered out.
@@ -278,7 +278,7 @@ def is_valid_paper(title: str, source: str | None, authors: list) -> bool:
         return False
 
     # 2. Title is too short (likely not a real paper)
-    if len(title) < 20:
+    if len(title) < min_title:
         return False
 
     # 3. No authors at all
@@ -660,7 +660,7 @@ def normalize_arxiv(entry: dict) -> dict | None:
         authors.append(author_data)
 
     # Validate paper quality
-    if not is_valid_paper(title, None, authors):
+    if not is_valid_paper(title, None, authors, min_title=1):  # an arXiv entry is always a paper ("Cheap Robots")
         return None
 
     # Get PDF link and DOI link

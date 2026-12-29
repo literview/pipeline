@@ -7,7 +7,7 @@ extracted here so `papers` keeps one normalization whichever writer runs:
 
   * `normalize_openalex`, `is_valid_paper` and `reconstruct_abstract` come from
     `ingest_journals.py`, which now calls them (its outputs on its existing tests are unchanged);
-  * `normalize_crossref` is `ingest_crossref.normalize_crossref_paper` without its OpenAlex
+  * `normalize_crossref` is the old `ingest_crossref.normalize_crossref_paper` without its OpenAlex
     abstract fallback (the drain must not spend a second network call inside a row's
     transaction) and with the journal name taken from the record's own `container-title`;
   * `normalize_arxiv` is `ingest.normalize_arxiv`, reading the same feedparser-shaped entry —
@@ -343,7 +343,7 @@ def normalize_openalex(work: dict, *, min_title: int = 20) -> dict | None:
 
 def normalize_crossref(item: dict, journal_name: str | None = None, *, min_title: int = 20) -> dict | None:
     """A Crossref work in our paper format. `journal_name` defaults to the record's own
-    container-title; unlike ingest_crossref.py this never falls back to OpenAlex for a missing
+    container-title; this never falls back to OpenAlex for a missing
     abstract (one network call per row inside a transaction is not worth an abstract the daily
     recovery cron fills anyway)."""
     doi = item.get("DOI")

@@ -5,7 +5,6 @@ Pure: no network, no database. The strings are verbatim substrings of NBER abstr
 """
 from __future__ import annotations
 
-import copy
 
 import pytest
 
@@ -146,27 +145,19 @@ def crossref_item(doi: str, journal: str) -> dict:
         "container-title": [journal],
         "abstract": f"<jats:p>{W35989}</jats:p>",
         "author": [{"given": "Ann", "family": "Lee", "affiliation": []}],
-        "published": {"date-parts": [[2026, 2]]},
+        "published": {"date-parts": [[2026, 2]]}, "created": {"date-parts": [[2026, 2, 9]]},
     }
 
 
 @pytest.mark.parametrize("normalize", [
     lambda item, journal: ingest_work.normalize_crossref(item),
-    lambda item, journal: ingest_crossref.normalize_crossref_paper(item, journal),
+    lambda item, journal: ingest_crossref.build(item, None, journal),
 ])
 def test_crossref_normalizers_space_nber_and_leave_others(normalize):
     assert normalize(crossref_item("10.3386/w35989", NBER_SOURCE), NBER_SOURCE)["abstract"] == W35989_SPACED
     other = normalize(crossref_item("10.1016/j.jpubeco.2026.105000", "Journal of Public Economics"),
                       "Journal of Public Economics")
     assert other["abstract"] == W35989
-
-
-def test_crossref_openalex_fallback_is_spaced(monkeypatch):
-    """ingest_crossref fills a missing Crossref abstract from OpenAlex; the NBER rule runs after the fallback."""
-    monkeypatch.setattr(ingest_crossref, "fetch_abstract_from_openalex", lambda doi: W35989)
-    item = crossref_item("10.3386/w35989", NBER_SOURCE)
-    item.pop("abstract")
-    assert ingest_crossref.normalize_crossref_paper(copy.deepcopy(item), NBER_SOURCE)["abstract"] == W35989_SPACED
 
 
 def test_nber_rss_normalizer_is_spaced():
